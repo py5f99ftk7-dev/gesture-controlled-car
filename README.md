@@ -1,216 +1,128 @@
-# ESP32 Hand Gesture Car Control
+# 手势控制小车（ESP32 + MPU + L298N）
 
-This project has two PlatformIO firmware folders:
+用手柄板上的姿态控制小车：前后靠倾斜，左右也靠倾斜，指令走 ESP-NOW 无线。电源、驱动、焊接、手势映射、失联停车都已经在实机上逐项验证过，下面写的是**当前的实际状态**，不是教程原文。
 
-- `transmeter/`: the hand-held controller with an `ESP32 + MPU6050`
-- `car-receiver/`: the car controller with an `ESP32 + L298N motor driver`
+## 现在能做什么
 
-The transmitter reads motion from the MPU6050 and sends one of these commands over ESP-NOW:
+| 手柄动作 | 发出的指令 | 车端动作 |
+| --- | --- | --- |
+| 向前倾（保持约 2 秒） | `FORWARD` | 两轮前进 |
+| 向后倾 | `BACKWARD` | 两轮后退 |
+| 向左压（左侧下沉） | `LEFT` | 原地左转（左轮退、右轮进） |
+| 向右压 | `RIGHT` | 原地右转（左轮进、右轮退） |
+| 放平 | `STOP` | 停车 |
+| 手柄断电 / 走出范围 | 车端 500ms 后自行停车 | 停车，并打印 `Signal lost: STOP` |
 
-- `FORWARD`
-- `BACKWARD`
-- `LEFT`
-- `RIGHT`
-- `STOP`
-
-The receiver gets the command and drives the car motors through the L298N module.
-
-## Project structure
+## 目录结构
 
 ```text
-remote-car-mpu6050-transmeter/
-├── transmeter/
-│   ├── platformio.ini
-│   └── src/main.cpp
-└── car-receiver/
-    ├── platformio.ini
-    └── src/main.cpp
+ESP32智能小车/
+├── 器件合照.JPG / 小车底座.JPG / ESP32正面.JPG / ESP32背面.JPG   ← 实物照片，留档
+└── gesture-controlled-car/
+    ├── README.md                 ← 本文件
+    ├── transmeter/               ← 手柄端固件（ESP32 + MPU 模块）
+    │   ├── platformio.ini
+    │   └── src/main.cpp
+    ├── car-receiver/             ← 车端固件（ESP32 + L298N）
+    │   ├── platformio.ini
+    │   └── src/main.cpp
+    └── 学习留痕/
+        ├── 学习笔记.md            ← 可复用的知识点、判断方法
+        ├── 实验记录.md            ← 每次实验的过程、数据、截图
+        └── images/               ← 记录里引用的串口截图
 ```
 
-## Hardware needed
+两份文档分工很死：**知识点进学习笔记，过程进实验记录**，别混着写。
 
-- 2x ESP32 DevKit boards
-- 1x MPU6050 sensor
-- 1x L298N motor driver
-- 1x car chassis with 2 DC motors
-- Battery for the car motors
-- USB cable for each ESP32
-- Jumper wires
+## 硬件清单
 
-## 1. Hand unit wiring: MPU6050 to ESP32
+- ESP32 开发板 ×2（`esp32doit-devkit-v1`）
+- 六轴 IMU 模块 ×1：电路板丝印 MPU-6050，实际读回 `WHO_AM_I = 0x70`，芯片型号未核实，现用 `MPU6500_WE` 驱动
+- L298N 电机驱动模块 ×1（HW-095）
+- 双电机小车底盘 ×1（普通橡胶胎，不是麦轮/全向轮）
+- 4 节 AA 电池（约 6V）供电机
+- USB 线 ×2，杜邦线若干
 
-The transmitter code uses the default ESP32 I2C pins. On `esp32doit-devkit-v1`, that is usually:
+## 接线
 
-- `GPIO21` = `SDA`
-- `GPIO22` = `SCL`
+### 手柄：IMU → ESP32
 
-Connect the MPU6050 like this:
-
-| MPU6050 pin | ESP32 pin |
+| 模块端 | ESP32 |
 | --- | --- |
-| `VCC` | `3V3` |
-| `GND` | `GND` |
-| `SDA` | `GPIO21` |
-| `SCL` | `GPIO22` |
+| VCC | 3V3 |
+| GND | GND |
+| SDA | GPIO21 |
+| SCL | GPIO22 |
 
-Not used in this code:
+`INT`、`XDA`、`XCL`、`AD0` 不用接。
 
-- `INT`
-- `XDA`
-- `XCL`
-- `AD0`
+### 车端：ESP32 → L298N
 
-Important:
-
-- Power the MPU6050 from `3.3V`, not from the ESP32 `5V` pin.
-- If your MPU6050 breakout has different voltage requirements, follow the sensor board label.
-
-## 2. Car wiring: ESP32 to L298N
-
-The receiver code uses these pins:
-
-| ESP32 pin | L298N pin | Purpose |
+| ESP32 | L298N | 作用 |
 | --- | --- | --- |
-| `GPIO5` | `ENA` | Motor A speed PWM |
-| `GPIO22` | `IN1` | Motor A direction |
-| `GPIO21` | `IN2` | Motor A direction |
-| `GPIO23` | `ENB` | Motor B speed PWM |
-| `GPIO19` | `IN3` | Motor B direction |
-| `GPIO18` | `IN4` | Motor B direction |
-| `GND` | `GND` | Common ground |
+| GPIO5 | ENA | A 路调速 |
+| GPIO22 | IN1 | A 路方向 |
+| GPIO21 | IN2 | A 路方向 |
+| GPIO19 | IN3 | B 路方向 |
+| GPIO18 | IN4 | B 路方向 |
+| GPIO23 | ENB | B 路调速 |
+| GND | GND | **必须共地，少这根线轮子不会动** |
 
-Motor power wiring:
+电源：电池正极进 `+12V`、负极进 `GND`（端子上的 `+5V` 空着，别往那儿接电池）。L298N 的三个跳线帽分工：`ENA`、`ENB` 拔掉交给 PWM 调速；`5V-EN` 留着，拔了整块板逻辑部分就没电。
 
-- Connect the car battery to the L298N motor power input.
-- Connect the two motors to the L298N motor output terminals.
-- Connect `ESP32 GND` to `L298N GND`.
+## 手势是怎么判的
 
-Important:
+手柄每轮读一次六轴数据，按下面顺序判断，命中就出指令：
 
-- Do not power the motors from the ESP32 `3.3V` pin.
-- The ESP32 and L298N must share the same ground.
-- Power the ESP32 with USB or a proper regulated supply.
+1. `ax > 3.0` → `LEFT`；`ax < -3.0` → `RIGHT`（左右倾斜，加速度计 X 轴）
+2. `ay > 5.0` → `BACKWARD`；`ay < -5.0` → `FORWARD`（前后倾斜，Y 轴）
+3. 都不满足 → `STOP`
 
-## 3. Upload the receiver code to the car ESP32
+左右优先于前后。判断完不做立即发送，先对最近 5 次结果投票取多数，抑制抖动。阈值单位是 m/s²，不是角度。
 
-Open the `car-receiver` folder as a PlatformIO project, or use the terminal in that folder.
+## 通信
 
-### Using PlatformIO in VS Code
+- ESP-NOW 点对点，不连路由器，两端同一信道即可
+- 手柄每 100ms 发一包，车端收包后由主循环执行；超过 500ms 没收到就停车
+- 车端 MAC 写在手柄源码里：`{0x64, 0x89, 0x14, 0x46, 0xD2, 0xE8}`，换板子要跟着改
 
-1. Connect the car ESP32 with USB.
-2. Open the `car-receiver` project.
-3. Build the project.
-4. Upload the project.
-5. Open Serial Monitor at `115200` baud if you want to check messages.
+## 烧录
 
-### Using PlatformIO CLI
+两个固件是独立的 PlatformIO 工程，端口分别是车端 COM6、手柄 COM7。
 
 ```bash
 cd car-receiver
-pio run
+pio run -t upload        # 上传前先 Ctrl+C 退出串口监视器，否则端口被占
+
+cd ../transmeter
 pio run -t upload
-pio device monitor -b 115200
 ```
 
-When it starts correctly, the receiver should print:
-
-```text
-Receiver ready (L298N + ESP32 v3)!
-```
-
-## 4. Set the receiver MAC address in the transmitter code
-
-Before uploading the hand controller, make sure the transmitter is sending to the correct MAC address of the car ESP32.
-
-In `transmeter/src/main.cpp`, the current receiver MAC is:
-
-```cpp
-uint8_t receiverMAC[] = {0x00, 0x4B, 0x12, 0x2C, 0xAB, 0xB0};
-```
-
-If your car ESP32 has a different Wi-Fi station MAC address, change this value before uploading the transmitter firmware.
-
-## 5. Upload the transmitter code to the hand ESP32
-
-Open the `transmeter` folder as a PlatformIO project, or use the terminal in that folder.
-
-### Using PlatformIO in VS Code
-
-1. Connect the hand ESP32 with USB.
-2. Open the `transmeter` project.
-3. Build the project.
-4. Upload the project.
-5. Open Serial Monitor at `115200` baud to see sensor values and sent commands.
-
-### Using PlatformIO CLI
+串口统一 115200：
 
 ```bash
-cd transmeter
-pio run
-pio run -t upload
-pio device monitor -b 115200
+pio device monitor -p COM6 -b 115200
 ```
 
-The transmitter project depends on these libraries from `transmeter/platformio.ini`:
+正常启动的标志：
 
-- `Adafruit MPU6050`
-- `Adafruit Unified Sensor`
-- `Adafruit BusIO`
+```text
+Receiver ready (L298N + ESP32 v3)!     ← 车端
+MPU6500 ready, WHO_AM_I=0x70           ← 手柄
+```
 
-PlatformIO installs them automatically during build.
+两个平台都锁在 `espressif32@6.4.0`（对应 Arduino-ESP32 2.0.11）。车端用的是旧版 LEDC API（`ledcSetup` + `ledcAttachPin`），升级框架会编译失败。
 
-## 6. How the gesture control works
+## 已知的限制
 
-The hand controller reads acceleration and gyro data from the MPU6050 and converts motion to commands:
+- **还差最后一步联跑**：车端收指令、串口打印、失联停车都验过了，但"电机上电 + 手柄倾斜 → 轮子真的按方向转"这一整套同时开机的测试还没做，前进时两轮是否同向也还是按电平推断的。
+- **普通橡胶胎原地转很吃力**。教程里的麦轮/全向轮靠小滚子侧滑，原地转几乎不费力；这台车胎面要横着蹭地，会打滑、磨胎，6V 下转得慢。判读时只要两轮转向相反就算对，别指望它转得利索。
+- **水平时 AX 不是 0**，稳在 0.9～1.5，门槛 3.0 只剩一点余量，手抖大一点会误触 `LEFT`。要更稳就把门槛抬到 4.0 或做零偏补偿。
+- **6V 经 L298N 会掉 1.2～1.8V**，电机实际只有 4 伏多，速度偏慢是正常的。
+- 手柄和车端都靠 USB 供电调试时，电池只管电机，`+5V` 端子不要接。
+- 焊 TT 电机端子别超过 3 秒，热量会顺着金属片把塑料盖里的连接点烫断，表现是有电流没扭力、只剩嗡嗡。
 
-- tilt/move forward -> `FORWARD`
-- tilt/move backward -> `BACKWARD`
-- rotate one way -> `LEFT`
-- rotate the other way -> `RIGHT`
-- no strong movement -> `STOP`
+## 文档
 
-The receiver listens for those commands and drives the motors.
-
-## 7. Running the full system
-
-1. Wire the `car-receiver` ESP32 to the L298N.
-2. Wire the `transmeter` ESP32 to the MPU6050.
-3. Upload the receiver firmware to the car ESP32.
-4. Make sure the transmitter code contains the correct receiver MAC address.
-5. Upload the transmitter firmware to the hand ESP32.
-6. Power the car.
-7. Move the hand unit and watch the commands in Serial Monitor.
-
-## 8. Troubleshooting
-
-### `Failed to find MPU6050 chip`
-
-Check:
-
-- `VCC` to `3V3`
-- `GND` to `GND`
-- `SDA` to `GPIO21`
-- `SCL` to `GPIO22`
-
-### `Failed to add peer` or ESP-NOW does not control the car
-
-Check:
-
-- the receiver MAC address in `transmeter/src/main.cpp`
-- both boards are powered
-- both boards use ESP32 Wi-Fi in station mode
-
-### Motors do not move
-
-Check:
-
-- L298N wiring
-- battery connection to the L298N
-- common ground between ESP32 and L298N
-- motor wires connected to the correct L298N output terminals
-
-## Notes
-
-- Both PlatformIO projects use the `esp32doit-devkit-v1` board.
-- The transmitter uses `ESP-NOW`, so both boards must be ESP32 boards.
-- Serial monitor speed for both projects is `115200`.
+- `学习留痕/学习笔记.md`：I²C 怎么读寄存器、六轴 IMU 原理、轴向反了改哪一层、失联停车为什么必须有……忘了就按顶部索引表翻。
+- `学习留痕/实验记录.md`：从编译报错到整车跑通的每一步，含读数、截图、改了哪几行代码。

@@ -2,6 +2,11 @@
 #include <WiFi.h>
 #include <esp_now.h>
 
+// 手势小车 · 车端
+// 职责：收 ESP-NOW 指令 → 驱动 L298N 两路电机
+// 引脚：ENA=5 IN1=22 IN2=21 / ENB=23 IN3=19 IN4=18（GND 必须与 ESP32 共地）
+// 安全：上电先停车；超过 500ms 收不到包自动停车
+
 // L298N pins
 #define ENA 5
 #define IN1 22
@@ -25,6 +30,12 @@ typedef struct struct_message {
 } struct_message;
 
 struct_message incomingData;
+
+// 失联保护：手柄每 100ms 发一包，超过 500ms 没收到就停车
+unsigned long lastRecvMs = 0;
+bool linkLost = false;
+bool commandPending = false;                          // 有新指令等待执行
+portMUX_TYPE receiveMux = portMUX_INITIALIZER_UNLOCKED; // 保护回调与主循环共享的数据
 
 // ---------------- MOTOR CONTROL ----------------
 
@@ -63,11 +74,11 @@ void moveCar(const char* cmd) {
     }
 
     else if (strcmp(cmd, "RIGHT") == 0) {
-        digitalWrite(IN1, HIGH);
-        digitalWrite(IN2, LOW);
+        digitalWrite(IN1, LOW);
+        digitalWrite(IN2, HIGH);
 
-        digitalWrite(IN3, HIGH);
-        digitalWrite(IN4, LOW);
+        digitalWrite(IN3, LOW);
+        digitalWrite(IN4, HIGH);
 
         setMotorA(230);
         setMotorB(230);
@@ -103,12 +114,16 @@ void moveCar(const char* cmd) {
 // ---------------- ESP-NOW CALLBACK ----------------
 
 void OnDataRecv(const uint8_t *mac, const uint8_t *data, int len) {
+    if (len != sizeof(incomingData)) {
+        return; // 长度不符合约定，不读取
+    }
+
+    portENTER_CRITICAL(&receiveMux);
     memcpy(&incomingData, data, sizeof(incomingData));
-
-    Serial.print("Commands Received: ");
-    Serial.println(incomingData.command);
-
-    moveCar(incomingData.command);
+    incomingData.command[sizeof(incomingData.command) - 1] = '\0';
+    lastRecvMs = millis();
+    commandPending = true;
+    portEXIT_CRITICAL(&receiveMux);
 }
 
 // ---------------- SETUP ----------------
@@ -127,6 +142,8 @@ void setup() {
     ledcSetup(PWM_CH_B, pwmFreq, pwmResolution);
     ledcAttachPin(ENB, PWM_CH_B);
 
+    stopMotors();   // 上电先把电机输出关掉，等手柄指令
+
     WiFi.mode(WIFI_STA);
 
     if (esp_now_init() != ESP_OK) {
@@ -142,5 +159,34 @@ void setup() {
 // ---------------- LOOP ----------------
 
 void loop() {
-    // ESP-NOW handles everything
+    struct_message latest;
+    unsigned long receivedAt;
+    bool updated;
+
+    // 把消息和时间一起取出来，避免读到写了一半的数据
+    portENTER_CRITICAL(&receiveMux);
+    latest = incomingData;
+    receivedAt = lastRecvMs;
+    updated = commandPending;
+    commandPending = false;
+    portEXIT_CRITICAL(&receiveMux);
+
+    if (updated) {
+        linkLost = false;
+    }
+
+    // 先判过期，再执行新指令
+    if (millis() - receivedAt >= 500) {
+        if (!linkLost) {
+            stopMotors();
+            linkLost = true;
+            Serial.println("Signal lost: STOP");
+        }
+    } else if (updated) {
+        moveCar(latest.command);
+        Serial.print("Commands Received: ");
+        Serial.println(latest.command);
+    }
+
+    delay(5);
 }
